@@ -131,10 +131,10 @@ const ADMIN_FIELDS = [
 ];
 
 // ===================== CLAUDE API HELPERS =====================
-// Mọi lời gọi Claude đi qua Netlify Function (netlify/functions/claude.mjs),
-// nên API key chỉ nằm trên máy chủ Netlify, không lộ trong mã nguồn trình duyệt.
+// Mọi lời gọi Claude đi qua hàm máy chủ /api/claude (Vercel: api/claude.js, Netlify: netlify/functions/claude.mjs),
+// nên API key chỉ nằm trên máy chủ, không lộ trong mã nguồn trình duyệt.
 
-const CLAUDE_ENDPOINT = "/.netlify/functions/claude";
+const CLAUDE_ENDPOINT = "/api/claude";
 
 async function callClaudeFunction(payload) {
   let response;
@@ -147,10 +147,13 @@ async function callClaudeFunction(payload) {
   } catch {
     throw new Error("Không kết nối được máy chủ. Kiểm tra mạng và thử lại.");
   }
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch(() => null);
+  if (!data) {
+    throw new Error("Máy chủ AI chưa được triển khai (không tìm thấy /api/claude).");
+  }
   if (!response.ok) {
     if (data.error === "NO_API_KEY") {
-      throw new Error("Chưa cấu hình ANTHROPIC_API_KEY trên Netlify.");
+      throw new Error("Chưa cấu hình ANTHROPIC_API_KEY trên máy chủ (Vercel/Netlify).");
     }
     throw new Error(data.error || `Lỗi máy chủ (${response.status}).`);
   }

@@ -6,6 +6,13 @@
   directory = "netlify/functions"
   node_bundler = "esbuild"
 
+# Cùng đường dẫn /api/claude với Vercel
+[[redirects]]
+  from = "/api/claude"
+  to = "/.netlify/functions/claude"
+  status = 200
+  force = true
+
 # SPA: mọi đường dẫn đều trả về index.html (không ảnh hưởng /.netlify/functions/*)
 [[redirects]]
   from = "/*"

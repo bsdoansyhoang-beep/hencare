@@ -18,13 +18,14 @@
 4. Vercel tự nhận biết Vite → bấm **Deploy**
 5. Chờ ~2 phút → nhận link dạng `hencare-abc123.vercel.app`
 
-### Bước 3 — Thêm API Key (Netlify)
-Chatbot AI và tính năng **tạo hồ sơ bệnh nhân từ ảnh** gọi Claude qua Netlify Function
-(`netlify/functions/claude.mjs`), nên API key chỉ nằm trên máy chủ, không lộ ra trình duyệt.
+### Bước 3 — Thêm API Key
+Chatbot AI và tính năng **tạo hồ sơ bệnh nhân từ ảnh** gọi Claude qua hàm máy chủ `/api/claude`
+(Vercel: `api/claude.js`, Netlify: `netlify/functions/claude.mjs`, logic chung ở `server/claude-handler.mjs`),
+nên API key chỉ nằm trên máy chủ, không lộ ra trình duyệt.
 1. Vào **console.anthropic.com** → lấy API key
-2. Netlify → Project configuration → Environment variables
-3. Thêm: `ANTHROPIC_API_KEY` = (API key của bạn)
-4. Deploys → Trigger deploy
+2. Vercel → Settings → Environment Variables (hoặc Netlify → Project configuration → Environment variables)
+3. Thêm: `ANTHROPIC_API_KEY` = (API key của bạn). Biến cũ `VITE_ANTHROPIC_API_KEY` vẫn được chấp nhận.
+4. Redeploy
 
 ## 🧑‍⚕️ Hồ sơ bệnh nhân từ ảnh
 Trang chủ → **Hồ sơ bệnh nhân** → **Tải ảnh để tạo hồ sơ mới**:
