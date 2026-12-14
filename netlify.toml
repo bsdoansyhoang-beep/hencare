@@ -1,0 +1,13 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# SPA: mọi đường dẫn đều trả về index.html (không ảnh hưởng /.netlify/functions/*)
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

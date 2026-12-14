@@ -131,74 +131,124 @@ const ADMIN_FIELDS = [
 ];
 
 // ===================== CLAUDE API HELPERS =====================
+// Mọi lời gọi Claude đi qua Netlify Function (netlify/functions/claude.mjs),
+// nên API key chỉ nằm trên máy chủ Netlify, không lộ trong mã nguồn trình duyệt.
 
-const ANTHROPIC_API_KEY = import.meta.env.VITE_ANTHROPIC_API_KEY;
+const CLAUDE_ENDPOINT = "/.netlify/functions/claude";
 
-async function callClaude(messages, { system, maxTokens = 1024 } = {}) {
-  if (!ANTHROPIC_API_KEY) {
-    throw new Error("VITE_ANTHROPIC_API_KEY chưa được cấu hình.");
+async function callClaudeFunction(payload) {
+  let response;
+  try {
+    response = await fetch(CLAUDE_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error("Không kết nối được máy chủ. Kiểm tra mạng và thử lại.");
   }
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": ANTHROPIC_API_KEY,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true",
-    },
-    body: JSON.stringify({
-      model: "claude-sonnet-4-6",
-      max_tokens: maxTokens,
-      ...(system ? { system } : {}),
-      messages,
-    }),
-  });
+  const data = await response.json().catch(() => ({}));
   if (!response.ok) {
-    throw new Error(`Lỗi gọi API Claude (${response.status})`);
+    if (data.error === "NO_API_KEY") {
+      throw new Error("Chưa cấu hình ANTHROPIC_API_KEY trên Netlify.");
+    }
+    throw new Error(data.error || `Lỗi máy chủ (${response.status}).`);
   }
-  const data = await response.json();
-  return data.content?.[0]?.text || "";
+  return data;
 }
 
-function fileToBase64(file) {
+// Thu nhỏ ảnh (ảnh iPhone thường 3–5 MB) về JPEG tối đa 1600px để gửi nhanh và nằm trong giới hạn của Netlify.
+function loadImage(file) {
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const match = /^data:(.*);base64,(.*)$/.exec(reader.result || "");
-      if (!match) return reject(new Error("Không đọc được ảnh."));
-      resolve({ mediaType: match[1] || file.type || "image/jpeg", data: match[2] });
-    };
-    reader.onerror = () => reject(new Error("Không đọc được ảnh."));
-    reader.readAsDataURL(file);
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Không đọc được ảnh. Hãy thử ảnh JPEG hoặc PNG.")); };
+    img.src = url;
   });
+}
+
+async function prepareImage(file, maxSide = 1600) {
+  const img = await loadImage(file);
+  const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(img.naturalWidth * scale);
+  canvas.height = Math.round(img.naturalHeight * scale);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+  return { dataUrl, mediaType: "image/jpeg", data: dataUrl.split(",")[1] };
 }
 
 async function extractPatientInfoFromImage(mediaType, base64Data) {
-  const text = await callClaude(
-    [
-      {
-        role: "user",
-        content: [
-          { type: "image", source: { type: "base64", media_type: mediaType, data: base64Data } },
-          {
-            type: "text",
-            text: 'Đây là ảnh chụp màn hình thông tin hành chính của một bệnh nhân lấy từ hệ thống bệnh viện. Hãy đọc kỹ và trả về CHỈ MỘT đối tượng JSON thuần (không markdown, không giải thích thêm) với các khóa sau (giá trị dạng chuỗi, để "" nếu ảnh không có thông tin đó): hoTen, ngaySinh (dd/mm/yyyy), gioiTinh, maKCB, diaChi, dienThoai, doiTuong, soThe, hanThe (dd/mm/yyyy), chanDoan.',
-          },
-        ],
-      },
-    ],
-    { maxTokens: 1024 }
-  );
-
-  const match = text.match(/\{[\s\S]*\}/);
-  if (!match) throw new Error("Không nhận dạng được dữ liệu từ ảnh.");
-  return JSON.parse(match[0]);
+  const { patient } = await callClaudeFunction({ action: "extract", image: { mediaType, data: base64Data } });
+  return patient || {};
 }
 
 function generatePatientId() {
   const seq = parseInt(localStorage.getItem("hencare_patient_seq") || "0", 10) + 1;
   localStorage.setItem("hencare_patient_seq", String(seq));
   return "BN" + String(seq).padStart(6, "0");
+}
+
+// ===================== DATE HELPERS =====================
+
+// "20/12/2023" -> Date
+function parseVNDate(str) {
+  const m = /^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})$/.exec((str || "").trim());
+  if (!m) return null;
+  const d = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1]));
+  return isNaN(d) ? null : d;
+}
+
+// "2026-12-20" (input type=date) -> Date
+function parseISODate(str) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str || "");
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+
+function formatVNDate(iso) {
+  const d = parseISODate(iso);
+  return d ? `${String(d.getDate()).padStart(2, "0")}/${String(d.getMonth() + 1).padStart(2, "0")}/${d.getFullYear()}` : "";
+}
+
+function todayISO() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+// Tuổi theo cách ghi của bệnh viện: dưới 6 tuổi tính theo tháng.
+function formatAge(ngaySinh) {
+  const dob = parseVNDate(ngaySinh);
+  if (!dob) return "";
+  const now = new Date();
+  let months = (now.getFullYear() - dob.getFullYear()) * 12 + (now.getMonth() - dob.getMonth());
+  if (now.getDate() < dob.getDate()) months -= 1;
+  if (months < 0) return "";
+  if (months < 72) return `${months} tháng tuổi`;
+  return `${Math.floor(months / 12)} tuổi`;
+}
+
+// Số ngày từ hôm nay đến ngày tái khám (âm = đã quá hẹn).
+function daysUntil(iso) {
+  const d = parseISODate(iso);
+  if (!d) return null;
+  const t = new Date();
+  const today = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+  return Math.round((d - today) / 86400000);
+}
+
+function FollowUpBadge({ iso }) {
+  const days = daysUntil(iso);
+  if (days === null) return null;
+  let text, color, bg;
+  if (days < 0) { text = `Quá hẹn ${-days} ngày`; color = COLORS.red; bg = COLORS.redSoft; }
+  else if (days === 0) { text = "Tái khám hôm nay"; color = COLORS.yellow; bg = COLORS.yellowSoft; }
+  else if (days <= 3) { text = `Tái khám sau ${days} ngày`; color = COLORS.yellow; bg = COLORS.yellowSoft; }
+  else { text = `Tái khám ${formatVNDate(iso)}`; color = COLORS.blue; bg = COLORS.blueSoft; }
+  return <span style={{ fontSize: 11, fontWeight: 600, color, background: bg, borderRadius: 999, padding: "2px 8px" }}>{text}</span>;
 }
 
 const ControlBadge = ({ level }) => {
@@ -518,22 +568,10 @@ function ChatScreen() {
         content: m.text,
       }));
 
-      const reply = await callClaude(history, {
-        maxTokens: 1000,
-        system: `Bạn là chatbot AI của ứng dụng HenCare — hỗ trợ phụ huynh quản lý hen phế quản trẻ dưới 5 tuổi.
-
-Hướng dẫn:
-- Trả lời bằng tiếng Việt, ngắn gọn, thân thiện
-- Hỏi thêm triệu chứng cụ thể khi cần
-- Đưa ra khuyến nghị theo 3 vùng: xanh/vàng/đỏ
-- KHÔNG chẩn đoán xác định, KHÔNG thay thế bác sĩ
-- Khi có dấu hiệu nguy hiểm: yêu cầu đến cơ sở y tế ngay
-- Mỗi câu trả lời tối đa 150 từ
-- Dùng emoji phù hợp để dễ đọc`,
-      });
+      const { reply } = await callClaudeFunction({ action: "chat", messages: history });
       setMessages(prev => [...prev, { role: "ai", text: reply || "Xin lỗi, có lỗi xảy ra. Vui lòng thử lại." }]);
     } catch (err) {
-      setMessages(prev => [...prev, { role: "ai", text: err.message?.includes("VITE_ANTHROPIC_API_KEY") ? "⚠️ Chatbot chưa được cấu hình API key (VITE_ANTHROPIC_API_KEY)." : "Lỗi kết nối. Vui lòng thử lại." }]);
+      setMessages(prev => [...prev, { role: "ai", text: "⚠️ " + (err.message || "Lỗi kết nối. Vui lòng thử lại.") }]);
     }
     setLoading(false);
   };
@@ -682,14 +720,44 @@ function ReportScreen() {
   );
 }
 
-function PatientsScreen({ patients, onAdd, onOpen }) {
+const labelStyle = { fontSize: 12, color: COLORS.gray400, fontWeight: 600, display: "block" };
+
+const EMPTY_MED = { ten: "", lieuLuong: "", cachDung: "", soNgay: "" };
+
+function PatientsScreen({ patients, onAddFromPhoto, onAddManual, onOpen }) {
+  const [query, setQuery] = useState("");
+  const q = query.trim().toLowerCase();
+  const list = patients
+    .filter((p) => !q || [p.hoTen, p.id, p.maKCB, p.dienThoai, p.soThe].some((v) => (v || "").toLowerCase().includes(q)))
+    .sort((a, b) => {
+      // Ai sắp đến hạn tái khám (hoặc đã quá hẹn) lên đầu.
+      const da = daysUntil(a.ngayTaiKham), db = daysUntil(b.ngayTaiKham);
+      if (da === null && db === null) return (b.createdAt || "").localeCompare(a.createdAt || "");
+      if (da === null) return 1;
+      if (db === null) return -1;
+      return da - db;
+    });
+
+  const handlePick = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) onAddFromPhoto(file);
+  };
+
   return (
     <div>
       <div style={styles.header}>
         <h2 style={{ fontSize: 20, fontWeight: 700, color: COLORS.gray800, margin: 0 }}>Hồ sơ bệnh nhân</h2>
       </div>
       <div style={{ padding: 16 }}>
-        <button onClick={onAdd} style={styles.btn("primary")}>📷 Thêm bệnh nhân mới</button>
+        <label style={{ ...styles.btn("primary"), display: "block", textAlign: "center" }}>
+          📷 Tải ảnh để tạo hồ sơ mới
+          <input type="file" accept="image/*" style={{ display: "none" }} onChange={handlePick} />
+        </label>
+        <p style={{ fontSize: 11, color: COLORS.gray400, textAlign: "center", margin: "6px 0 10px" }}>
+          Hệ thống tự nhận dạng thông tin hành chính từ ảnh. Phần điều trị bạn tự điền.
+        </p>
+        <button onClick={onAddManual} style={styles.btn("ghost")}>✍️ Nhập thủ công</button>
 
         {patients.length === 0 ? (
           <p style={{ textAlign: "center", color: COLORS.gray400, fontSize: 13, marginTop: 24 }}>
@@ -697,14 +765,25 @@ function PatientsScreen({ patients, onAdd, onOpen }) {
           </p>
         ) : (
           <div style={{ marginTop: 16 }}>
-            <p style={styles.sectionTitle}>Danh sách ({patients.length})</p>
-            {patients.map((p) => (
-              <div key={p.id} onClick={() => onOpen(p.id)} style={{ ...styles.card, cursor: "pointer", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <div>
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="🔍 Tìm theo tên, mã BN, mã KCB, SĐT..."
+              style={{ ...inputFieldStyle, marginTop: 0, marginBottom: 12, background: COLORS.white }}
+            />
+            <p style={styles.sectionTitle}>Danh sách ({list.length})</p>
+            {list.map((p) => (
+              <div key={p.id} onClick={() => onOpen(p.id)} style={{ ...styles.card, cursor: "pointer", display: "flex", gap: 12, alignItems: "center" }}>
+                <div style={{
+                  width: 40, height: 40, borderRadius: "50%", background: COLORS.blueSoft, color: COLORS.blue,
+                  display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, flexShrink: 0,
+                }}>{(p.hoTen || "?").trim().split(/\s+/).pop()?.[0]?.toUpperCase() || "?"}</div>
+                <div style={{ flex: 1, minWidth: 0 }}>
                   <p style={{ margin: 0, fontWeight: 700, fontSize: 15, color: COLORS.gray800 }}>{p.hoTen || "(Chưa có tên)"}</p>
-                  <p style={{ margin: "2px 0 0", fontSize: 12, color: COLORS.gray400 }}>
-                    Mã BN: {p.id}{p.maKCB ? ` · Mã KCB: ${p.maKCB}` : ""}
+                  <p style={{ margin: "2px 0 4px", fontSize: 12, color: COLORS.gray400 }}>
+                    {[p.id, formatAge(p.ngaySinh), p.gioiTinh].filter(Boolean).join(" · ")}
                   </p>
+                  <FollowUpBadge iso={p.ngayTaiKham} />
                 </div>
                 <span style={{ color: COLORS.gray400, fontSize: 18 }}>›</span>
               </div>
@@ -716,47 +795,90 @@ function PatientsScreen({ patients, onAdd, onOpen }) {
   );
 }
 
-function PatientFormScreen({ existingPatient, onSave, onCancel }) {
+function PatientFormScreen({ existingPatient, initialFile, onSave, onDelete, onCancel }) {
   const [patientId] = useState(() => existingPatient?.id || generatePatientId());
   const [photoPreview, setPhotoPreview] = useState(null);
   const [extracting, setExtracting] = useState(false);
   const [error, setError] = useState("");
+  const [autoFilled, setAutoFilled] = useState({});
   const [form, setForm] = useState(() => ({
     hoTen: "", ngaySinh: "", gioiTinh: "", maKCB: "", diaChi: "",
     dienThoai: "", doiTuong: "", soThe: "", hanThe: "", chanDoan: "",
-    tienSuBenh: "", ghiChu: "",
+    ngayKham: todayISO(), ngayTaiKham: "", tienSuBenh: "", loiDan: "", ghiChu: "",
     ...existingPatient,
   }));
   const [meds, setMeds] = useState(existingPatient?.thuocDieuTri || []);
 
-  const setField = (key) => (e) => setForm((p) => ({ ...p, [key]: e.target.value }));
+  const setField = (key) => (e) => {
+    const value = e.target.value;
+    setForm((p) => ({ ...p, [key]: value }));
+    setAutoFilled((p) => ({ ...p, [key]: false }));
+  };
 
-  const handleFile = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = "";
-    if (!file) return;
+  const processFile = async (file) => {
     setError("");
     setExtracting(true);
     try {
-      const { mediaType, data } = await fileToBase64(file);
-      setPhotoPreview(`data:${mediaType};base64,${data}`);
+      const { dataUrl, mediaType, data } = await prepareImage(file);
+      setPhotoPreview(dataUrl);
       const extracted = await extractPatientInfoFromImage(mediaType, data);
-      setForm((p) => ({ ...p, ...extracted }));
+      // Chỉ ghi đè các ô AI đọc được, không xoá những gì đã nhập.
+      const found = Object.fromEntries(
+        ADMIN_FIELDS.map(([k]) => [k, extracted[k]]).filter(([, v]) => typeof v === "string" && v.trim())
+      );
+      if (Object.keys(found).length === 0) {
+        setError("Không tìm thấy thông tin bệnh nhân trong ảnh. Vui lòng chụp rõ hơn hoặc nhập thủ công.");
+      }
+      setForm((p) => ({ ...p, ...found }));
+      setAutoFilled(Object.fromEntries(Object.keys(found).map((k) => [k, true])));
     } catch (err) {
-      setError(err.message?.includes("VITE_ANTHROPIC_API_KEY")
-        ? "⚠️ Chưa cấu hình API key (VITE_ANTHROPIC_API_KEY). Vui lòng nhập thông tin thủ công."
-        : "Không nhận dạng được thông tin từ ảnh. Vui lòng kiểm tra lại ảnh hoặc nhập thủ công.");
+      setError(`${err.message || "Không nhận dạng được ảnh."} Bạn vẫn có thể nhập thủ công.`);
     }
     setExtracting(false);
   };
 
-  const addMed = () => setMeds((p) => [...p, { ten: "", lieuLuong: "", tanSuat: "" }]);
+  useEffect(() => {
+    if (initialFile) processFile(initialFile);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFile]);
+
+  const handleFile = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) processFile(file);
+  };
+
+  const addMed = () => setMeds((p) => [...p, { ...EMPTY_MED }]);
   const updateMed = (i, key, value) => setMeds((p) => p.map((m, idx) => (idx === i ? { ...m, [key]: value } : m)));
   const removeMed = (i) => setMeds((p) => p.filter((_, idx) => idx !== i));
 
-  const handleSave = () => {
-    onSave({ ...form, id: patientId, thuocDieuTri: meds, createdAt: existingPatient?.createdAt || new Date().toISOString() });
+  const setFollowUpAfter = (days) => {
+    const base = parseISODate(form.ngayKham) || new Date();
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + days);
+    const iso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    setForm((p) => ({ ...p, ngayTaiKham: iso }));
   };
+
+  const handleSave = () => {
+    if (!form.hoTen.trim()) {
+      setError("Vui lòng nhập họ tên bệnh nhân trước khi lưu.");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+    onSave({
+      ...form,
+      id: patientId,
+      thuocDieuTri: meds.filter((m) => m.ten.trim()),
+      createdAt: existingPatient?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleDelete = () => {
+    if (window.confirm(`Xoá hồ sơ ${form.hoTen || patientId}? Thao tác này không hoàn tác được.`)) onDelete(patientId);
+  };
+
+  const age = formatAge(form.ngaySinh);
 
   return (
     <div>
@@ -764,7 +886,7 @@ function PatientFormScreen({ existingPatient, onSave, onCancel }) {
         <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
           <button onClick={onCancel} style={{ background: "none", border: "none", fontSize: 20, cursor: "pointer", color: COLORS.gray800, padding: 0 }}>←</button>
           <h2 style={{ fontSize: 18, fontWeight: 700, color: COLORS.gray800, margin: 0 }}>
-            {existingPatient ? "Hồ sơ bệnh nhân" : "Thêm bệnh nhân mới"}
+            {existingPatient ? "Hồ sơ bệnh nhân" : "Đăng ký bệnh nhân mới"}
           </h2>
         </div>
       </div>
@@ -773,15 +895,23 @@ function PatientFormScreen({ existingPatient, onSave, onCancel }) {
         <div style={{ ...styles.card, textAlign: "center" }}>
           <p style={{ fontSize: 12, color: COLORS.gray400, margin: "0 0 4px" }}>Mã bệnh nhân</p>
           <p style={{ fontSize: 20, fontWeight: 700, color: COLORS.blue, margin: 0 }}>{patientId}</p>
+          {(form.hoTen || age) && (
+            <p style={{ fontSize: 13, color: COLORS.gray600, margin: "6px 0 0" }}>
+              {[form.hoTen, age, form.gioiTinh].filter(Boolean).join(" · ")}
+            </p>
+          )}
         </div>
 
         <p style={styles.sectionTitle}>Ảnh thông tin bệnh nhân</p>
         <label style={{
           ...styles.card, display: "flex", flexDirection: "column", alignItems: "center", gap: 8,
-          border: `1.5px dashed ${COLORS.gray200}`, cursor: "pointer",
+          border: `1.5px dashed ${COLORS.gray200}`, cursor: extracting ? "wait" : "pointer",
         }}>
           {photoPreview ? (
-            <img src={photoPreview} alt="Ảnh bệnh nhân" style={{ maxWidth: "100%", maxHeight: 200, borderRadius: 10, objectFit: "contain" }} />
+            <>
+              <img src={photoPreview} alt="Ảnh bệnh nhân" style={{ maxWidth: "100%", maxHeight: 220, borderRadius: 10, objectFit: "contain" }} />
+              {!extracting && <span style={{ fontSize: 12, color: COLORS.blue, fontWeight: 600 }}>Chọn ảnh khác</span>}
+            </>
           ) : (
             <>
               <span style={{ fontSize: 28 }}>📷</span>
@@ -789,44 +919,103 @@ function PatientFormScreen({ existingPatient, onSave, onCancel }) {
               <span style={{ fontSize: 11, color: COLORS.gray400 }}>Hệ thống sẽ tự động nhận dạng thông tin hành chính</span>
             </>
           )}
-          <input type="file" accept="image/*" style={{ display: "none" }} onChange={handleFile} />
+          <input type="file" accept="image/*" style={{ display: "none" }} onChange={handleFile} disabled={extracting} />
         </label>
-        {extracting && <p style={{ fontSize: 12, color: COLORS.blue, textAlign: "center", marginTop: 6 }}>⏳ Đang nhận dạng thông tin từ ảnh...</p>}
-        {error && <p style={{ fontSize: 12, color: COLORS.red, textAlign: "center", marginTop: 6 }}>{error}</p>}
+        {extracting && <p style={{ fontSize: 12, color: COLORS.blue, textAlign: "center", margin: "-4px 0 12px" }}>⏳ Đang nhận dạng thông tin từ ảnh (khoảng 5–15 giây)...</p>}
+        {error && <p style={{ fontSize: 12, color: COLORS.red, textAlign: "center", margin: "-4px 0 12px" }}>{error}</p>}
+        {!extracting && Object.values(autoFilled).some(Boolean) && (
+          <p style={{ fontSize: 12, color: COLORS.green, textAlign: "center", margin: "-4px 0 12px" }}>
+            ✓ Đã tự điền {Object.values(autoFilled).filter(Boolean).length} trường. Vui lòng kiểm tra lại trước khi lưu.
+          </p>
+        )}
 
-        <p style={styles.sectionTitle}>Thông tin hành chính</p>
+        <p style={styles.sectionTitle}>Thông tin hành chính (tự động nhận dạng)</p>
         <div style={styles.card}>
-          {ADMIN_FIELDS.map(([key, label]) => (
-            <div key={key} style={{ marginBottom: 10 }}>
-              <label style={{ fontSize: 12, color: COLORS.gray400, fontWeight: 600 }}>{label}</label>
-              <input value={form[key] || ""} onChange={setField(key)} style={inputFieldStyle} />
-            </div>
-          ))}
+          {ADMIN_FIELDS.map(([key, label]) => {
+            const Tag = key === "chanDoan" || key === "diaChi" ? "textarea" : "input";
+            return (
+              <div key={key} style={{ marginBottom: 10 }}>
+                <label style={labelStyle}>
+                  {label}
+                  {autoFilled[key] && <span style={{ color: COLORS.green, fontWeight: 500 }}> · tự điền</span>}
+                  {key === "ngaySinh" && age && <span style={{ color: COLORS.gray600, fontWeight: 500 }}> · {age}</span>}
+                </label>
+                <Tag
+                  value={form[key] || ""}
+                  onChange={setField(key)}
+                  rows={key === "chanDoan" ? 4 : 2}
+                  placeholder={key === "ngaySinh" || key === "hanThe" ? "dd/mm/yyyy" : ""}
+                  inputMode={key === "dienThoai" ? "tel" : undefined}
+                  style={{
+                    ...inputFieldStyle,
+                    ...(Tag === "textarea" ? { resize: "vertical" } : {}),
+                    ...(autoFilled[key] ? { borderColor: "#86EFAC", background: COLORS.greenSoft } : {}),
+                  }}
+                />
+              </div>
+            );
+          })}
         </div>
 
-        <p style={styles.sectionTitle}>Thông tin điều trị (tự nhập)</p>
+        <p style={styles.sectionTitle}>Thông tin điều trị (bác sĩ tự điền)</p>
         <div style={styles.card}>
-          <label style={{ fontSize: 12, color: COLORS.gray400, fontWeight: 600 }}>Tiền sử bệnh</label>
-          <textarea value={form.tienSuBenh || ""} onChange={setField("tienSuBenh")} rows={3} style={{ ...inputFieldStyle, resize: "vertical" }} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <div style={{ flex: 1 }}>
+              <label style={labelStyle}>Ngày khám</label>
+              <input type="date" value={form.ngayKham || ""} onChange={setField("ngayKham")} style={inputFieldStyle} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <label style={labelStyle}>Ngày tái khám</label>
+              <input type="date" value={form.ngayTaiKham || ""} onChange={setField("ngayTaiKham")} style={inputFieldStyle} />
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: 11, color: COLORS.gray400 }}>Hẹn sau:</span>
+            {[[7, "1 tuần"], [14, "2 tuần"], [30, "1 tháng"], [90, "3 tháng"]].map(([d, l]) => (
+              <button key={d} onClick={() => setFollowUpAfter(d)} style={{
+                border: `1px solid ${COLORS.gray200}`, background: COLORS.white, borderRadius: 999,
+                padding: "3px 10px", fontSize: 12, color: COLORS.gray600, cursor: "pointer",
+              }}>{l}</button>
+            ))}
+          </div>
+          {form.ngayTaiKham && <div style={{ marginTop: 8 }}><FollowUpBadge iso={form.ngayTaiKham} /></div>}
 
-          <label style={{ fontSize: 12, color: COLORS.gray400, fontWeight: 600, marginTop: 12, display: "block" }}>Thuốc đang dùng</label>
+          <label style={{ ...labelStyle, marginTop: 14 }}>Thuốc điều trị</label>
+          {meds.length === 0 && <p style={{ fontSize: 12, color: COLORS.gray400, margin: "4px 0 0" }}>Chưa có thuốc nào.</p>}
           {meds.map((m, i) => (
-            <div key={i} style={{ display: "flex", gap: 6, marginTop: 6 }}>
-              <input placeholder="Tên thuốc" value={m.ten} onChange={(e) => updateMed(i, "ten", e.target.value)} style={{ ...inputFieldStyle, flex: 2, marginTop: 0 }} />
-              <input placeholder="Liều lượng" value={m.lieuLuong} onChange={(e) => updateMed(i, "lieuLuong", e.target.value)} style={{ ...inputFieldStyle, flex: 1, marginTop: 0 }} />
-              <input placeholder="Tần suất" value={m.tanSuat} onChange={(e) => updateMed(i, "tanSuat", e.target.value)} style={{ ...inputFieldStyle, flex: 1, marginTop: 0 }} />
-              <button onClick={() => removeMed(i)} style={{ border: "none", background: "none", color: COLORS.red, fontSize: 16, cursor: "pointer", padding: "0 4px" }}>✕</button>
+            <div key={i} style={{ border: `1px solid ${COLORS.gray200}`, borderRadius: 10, padding: 10, marginTop: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: COLORS.gray600 }}>Thuốc {i + 1}</span>
+                <button onClick={() => removeMed(i)} style={{ border: "none", background: "none", color: COLORS.red, fontSize: 13, cursor: "pointer" }}>✕ Xoá</button>
+              </div>
+              <input placeholder="Tên thuốc, hàm lượng (vd: Flixotide 50mcg)" value={m.ten} onChange={(e) => updateMed(i, "ten", e.target.value)} style={inputFieldStyle} />
+              <div style={{ display: "flex", gap: 6 }}>
+                <input placeholder="Liều mỗi lần (vd: 2 nhát xịt)" value={m.lieuLuong} onChange={(e) => updateMed(i, "lieuLuong", e.target.value)} style={{ ...inputFieldStyle, flex: 3 }} />
+                <input placeholder="Số ngày" inputMode="numeric" value={m.soNgay || ""} onChange={(e) => updateMed(i, "soNgay", e.target.value)} style={{ ...inputFieldStyle, flex: 1 }} />
+              </div>
+              <input placeholder="Cách dùng (vd: sáng 1, tối 1, sau ăn)" value={m.cachDung ?? m.tanSuat ?? ""} onChange={(e) => updateMed(i, "cachDung", e.target.value)} style={inputFieldStyle} />
             </div>
           ))}
           <button onClick={addMed} style={{ ...styles.btn("ghost"), marginTop: 8 }}>+ Thêm thuốc</button>
 
-          <label style={{ fontSize: 12, color: COLORS.gray400, fontWeight: 600, marginTop: 12, display: "block" }}>Ghi chú</label>
+          <label style={{ ...labelStyle, marginTop: 14 }}>Lời dặn</label>
+          <textarea value={form.loiDan || ""} onChange={setField("loiDan")} rows={3} placeholder="Vd: tái khám ngay khi khó thở, sốt cao..." style={{ ...inputFieldStyle, resize: "vertical" }} />
+
+          <label style={{ ...labelStyle, marginTop: 12 }}>Tiền sử bệnh</label>
+          <textarea value={form.tienSuBenh || ""} onChange={setField("tienSuBenh")} rows={2} style={{ ...inputFieldStyle, resize: "vertical" }} />
+
+          <label style={{ ...labelStyle, marginTop: 12 }}>Ghi chú</label>
           <textarea value={form.ghiChu || ""} onChange={setField("ghiChu")} rows={2} style={{ ...inputFieldStyle, resize: "vertical" }} />
         </div>
 
         <button onClick={handleSave} disabled={extracting} style={{ ...styles.btn("primary"), opacity: extracting ? 0.6 : 1 }}>
           💾 Lưu hồ sơ bệnh nhân
         </button>
+        {existingPatient && (
+          <button onClick={handleDelete} style={{ ...styles.btn("secondary"), color: COLORS.red, marginTop: 10 }}>
+            🗑 Xoá hồ sơ
+          </button>
+        )}
       </div>
     </div>
   );
@@ -851,6 +1040,8 @@ export default function HenCare() {
     }
   });
   const [editingPatient, setEditingPatient] = useState(null);
+  const [pendingFile, setPendingFile] = useState(null);
+  const [formKey, setFormKey] = useState(0);
 
   useEffect(() => {
     localStorage.setItem("hencare_patients", JSON.stringify(patients));
@@ -878,15 +1069,19 @@ export default function HenCare() {
     patients: (
       <PatientsScreen
         patients={patients}
-        onAdd={() => { setEditingPatient(null); setTab("patientForm"); }}
-        onOpen={(id) => { setEditingPatient(patients.find((p) => p.id === id) || null); setTab("patientForm"); }}
+        onAddFromPhoto={(file) => { setEditingPatient(null); setPendingFile(file); setFormKey((k) => k + 1); setTab("patientForm"); }}
+        onAddManual={() => { setEditingPatient(null); setPendingFile(null); setFormKey((k) => k + 1); setTab("patientForm"); }}
+        onOpen={(id) => { setEditingPatient(patients.find((p) => p.id === id) || null); setPendingFile(null); setFormKey((k) => k + 1); setTab("patientForm"); }}
       />
     ),
     patientForm: (
       <PatientFormScreen
+        key={formKey}
         existingPatient={editingPatient}
-        onSave={(p) => { savePatient(p); setTab("patients"); }}
-        onCancel={() => setTab("patients")}
+        initialFile={pendingFile}
+        onSave={(p) => { savePatient(p); setPendingFile(null); setTab("patients"); }}
+        onDelete={(id) => { setPatients((prev) => prev.filter((p) => p.id !== id)); setTab("patients"); }}
+        onCancel={() => { setPendingFile(null); setTab("patients"); }}
       />
     ),
   };
